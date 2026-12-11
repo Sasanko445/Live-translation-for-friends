@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""Потоковое распознавание речи (faster-whisper).
+
+Аудио копится в буфер. Пока идёт речь, буфер периодически распознаётся и
+отдаётся как «черновик» (on_partial). Когда наступает пауза — буфер
+распознаётся окончательно (on_final). Очень длинная речь режется по
+max_seconds, чтобы субтитры не отставали.
+
+Язык определяется по первой достаточно длинной фразе и фиксируется: на
+коротких кусках Whisper склонен путать близкие языки (ru/uk/pl).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+
+RATE = 16000
+DEFAULT_LANGUAGES = ("ru", "uk", "en", "fr")
+
+# Whisper-модель одна на субтитры и на голосовой ответ. Не даём двум
+# потокам распознавать одновременно: меньше пиков VRAM и предсказуемее
+# время отклика.
+MODEL_LOCK = threading.Lock()
+
+JUNK = (
+    "thank you",
+    "thanks for watching",
+    "subtitles by",
+    "subtitles made",
+    "subscribe to",
+    "продолжение следует",
+    "субтитры сделал",
+    "субтитры создавал",
+    "субтитры добавил",
+    "спасибо за просмотр",
+    "подпишись на канал",
+    "редактор субтитров",
+    "sous-titres",
+    "abonnez-vous",
+    "merci d'avoir regardé",
+    "дякую за перегляд",
+    "субтитри",
+)
+
+
+class StreamingASR:
+    def __init__(self, cfg, on_partial, on_final, log=print):
+        self.cfg = cfg
+        self.on_partial = on_partial
+        self.on_final = on_final
+        self.log = log
+        self._lock = threading.Lock()
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._speech = False
+        self._silence_since = 0.0
+        self._last_partial = 0.0
+        self._last_partial_text = ""
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="asr", daemon=True)
+        self.device = "?"
+        self._lang = (cfg.get("language") or "").lower() or None
+        allowed = cfg.get("allowed_languages") or DEFAULT_LANGUAGES
+        self._allowed = {str(item).lower() for item in allowed}
+        self.model = self._load_model()
+
+    # ------------------------------------------------------------------
+    def _load_model(self):
+        requested = str(self.cfg.get("device") or "auto").lower()
+        compute = str(self.cfg.get("compute_type") or "int8_float16")
+        attempts = []
+        if requested in ("auto", "cuda"):
+            attempts.append(("cuda", compute))
+        if requested in ("auto", "cpu"):
+            attempts.append(("cpu", "int8"))
+
+        from .cuda import prepare_cuda_dlls
+
+        prepare_cuda_dlls()
+        from faster_whisper import WhisperModel
+
+        last_error = None
+        for device, ctype in attempts:
+            try:
+                started = time.time()
+                self.log(f"Загружаю модель {self.cfg['model']} ({device}/{ctype})...")
+                model = WhisperModel(
+                    self.cfg["model"],
+                    device=device,
+                    compute_type=ctype,
+                    download_root=str(self.cfg["model_dir"]),
+                )
+                model.transcribe(np.zeros(RATE // 2, dtype=np.float32), beam_size=1)
+                self.device = device
+                self.log(f"Модель готова за {time.time() - started:.1f} с ({device}).")
+                return model
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                self.log(f"Не удалось запустить на {device}: {exc}")
+        raise RuntimeError(f"Не удалось загрузить модель: {last_error}")
+
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def reset_language(self) -> None:
+        self._lang = None
+        self.log("Язык сброшен — определю заново по следующей фразе.")
+
+    @property
+    def language(self) -> str | None:
+        return self._lang
+
+    def feed(self, samples: np.ndarray) -> None:
+        if samples is None or not len(samples):
+            return
+        with self._lock:
+            self._buf = np.concatenate((self._buf, samples.astype(np.float32)))
+            limit = int(RATE * (float(self.cfg["max_seconds"]) + 2.0))
+            if len(self._buf) > limit:
+                self._buf = self._buf[-limit:]
+
+    # ------------------------------------------------------------------
+    def _transcribe(self, audio: np.ndarray, detect: bool = False):
+        language = None if (detect or not self._lang) else self._lang
+        with MODEL_LOCK:
+            segments, info = self.model.transcribe(
+                audio,
+                language=language,
+                beam_size=1,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 100},
+                condition_on_previous_text=False,
+                without_timestamps=True,
+            )
+            parts = []
+            for segment in segments:
+                text = (segment.text or "").strip()
+                if not text:
+                    continue
+                if float(getattr(segment, "no_speech_prob", 0.0) or 0.0) > 0.75:
+                    continue
+                low = text.lower().strip(" .,!?…")
+                if any(junk in low for junk in JUNK) and len(low) <= 90:
+                    continue
+                parts.append(text)
+        return " ".join(parts).strip(), info
+
+    def _language(self, info) -> str:
+        if self._lang:
+            return self._lang
+        detected = getattr(info, "language", None)
+        probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        if detected in self._allowed and probability >= 0.55:
+            return str(detected)
+        return str(detected or "??")
+
+    # ------------------------------------------------------------------
+    def _loop(self) -> None:
+        partial_every = float(self.cfg["partial_every"])
+        max_seconds = float(self.cfg["max_seconds"])
+        silence_ms = float(self.cfg["silence_ms"])
+        min_energy = float(self.cfg["min_energy"])
+        multiplier = float(self.cfg["energy_multiplier"])
+        noise = min_energy
+
+        while not self._stop.is_set():
+            time.sleep(0.1)
+            with self._lock:
+                if not len(self._buf):
+                    continue
+                buffer = self._buf
+
+            tail = buffer[-int(RATE * 0.25):]
+            rms = float(np.sqrt(np.mean(tail * tail))) if len(tail) else 0.0
+            now = time.monotonic()
+            voiced = rms > max(min_energy, noise * multiplier)
+
+            if voiced:
+                noise = max(min_energy, noise * 0.995 + rms * 0.005)
+                if not self._speech:
+                    self._speech = True
+                    self._silence_since = 0.0
+            elif self._speech:
+                if not self._silence_since:
+                    self._silence_since = now
+                elif (now - self._silence_since) * 1000.0 >= silence_ms:
+                    self._finish(buffer)
+                    continue
+            else:
+                noise = noise * 0.99 + rms * 0.01
+
+            duration = len(buffer) / RATE
+            if self._speech and duration >= max_seconds:
+                self._finish(buffer, forced=True)
+                continue
+
+            if (
+                self._speech
+                and duration >= 0.6
+                and (now - self._last_partial) >= partial_every
+            ):
+                self._last_partial = now
+                try:
+                    text, info = self._transcribe(buffer, detect=not self._lang)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"ASR: {exc}")
+                    continue
+                if text and text != self._last_partial_text:
+                    self._last_partial_text = text
+                    self.on_partial(text, self._language(info))
+
+    def _finish(self, buffer: np.ndarray, forced: bool = False) -> None:
+        duration = len(buffer) / RATE
+        with self._lock:
+            self._buf = np.zeros(0, dtype=np.float32)
+        self._speech = False
+        self._silence_since = 0.0
+        self._last_partial = 0.0
+        self._last_partial_text = ""
+
+        if duration < float(self.cfg["min_seconds"]):
+            return
+
+        try:
+            detect = self._lang is None and duration >= 1.5
+            text, info = self._transcribe(buffer, detect=detect)
+            if detect:
+                detected = getattr(info, "language", None)
+                probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+                if detected in self._allowed and probability >= 0.55:
+                    self._lang = str(detected)
+                    self.log(f"Язык разговора: {self._lang} ({probability:.0%}).")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"ASR: {exc}")
+            return
+        if not text:
+            return
+        self.on_final(text, self._language(info), duration, forced)
