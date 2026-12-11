@@ -44,8 +44,16 @@ OutputBaseFilename={#SetupName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+
+#ifdef ComponentsDir
+; Полный установщик весит больше 4 ГБ — Windows не соберёт такой одним файлом.
+; Разбиваем на exe + несколько .bin; при установке нужны все части рядом.
+DiskSpanning=yes
+DiskSliceSize=2000000000
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\runtime\python.exe
 CloseApplications=yes
@@ -71,9 +79,10 @@ Source: "{#PayloadDir}\build\LiveTranslator.bat"; DestDir: "{app}"; DestName: "L
 
 #ifdef ComponentsDir
 ; --- офлайн-компоненты: сначала во временную папку, потом tar.exe ---
-Source: "{#ComponentsDir}\runtime.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall
-Source: "{#ComponentsDir}\models-whisper.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall skipifsourcedoesntexist
-Source: "{#ComponentsDir}\models-nllb.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall skipifsourcedoesntexist
+; nocompression: архивы уже сжаты, повторно жать их бессмысленно и очень долго.
+Source: "{#ComponentsDir}\runtime.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall nocompression
+Source: "{#ComponentsDir}\models-whisper.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall nocompression skipifsourcedoesntexist
+Source: "{#ComponentsDir}\models-nllb.zip"; DestDir: "{tmp}\lt"; Flags: deleteafterinstall nocompression skipifsourcedoesntexist
 #endif
 
 [Icons]
@@ -85,8 +94,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\LiveTranslator.bat"; WorkingD
 Filename: "{app}\LiveTranslator.bat"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent shellexec
 
 [Registry]
-Root: HKCU; Subkey: "Software\LiveTranslator"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\LiveTranslator"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletekey
+; HKLM: установка идёт от администратора, текущий пользователь может быть другой.
+Root: HKLM; Subkey: "Software\LiveTranslator"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\LiveTranslator"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletekey
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\app\__pycache__"
@@ -180,16 +190,20 @@ end;
 
 function UnpackZip(const Name, DestDir, Stage: String): Boolean;
 var
-  TmpDir: String;
+  TmpDir, ZipPath: String;
 begin
-  TmpDir := ExpandConstant('{tmp}\lt');
+  TmpDir := ExpandConstant('{tmp}');
   Result := True;
+  { Скачанные компоненты лежат прямо во временной папке, офлайн — во вложенной lt. }
   if FileExists(TmpDir + '\' + Name) then
-  begin
-    WizardForm.StatusLabel.Caption := Stage;
-    WizardForm.StatusLabel.Update;
-    Result := ExtractZip(TmpDir + '\' + Name, DestDir);
-  end;
+    ZipPath := TmpDir + '\' + Name
+  else if FileExists(TmpDir + '\lt\' + Name) then
+    ZipPath := TmpDir + '\lt\' + Name
+  else
+    Exit;
+  WizardForm.StatusLabel.Caption := Stage;
+  WizardForm.StatusLabel.Update;
+  Result := ExtractZip(ZipPath, DestDir);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

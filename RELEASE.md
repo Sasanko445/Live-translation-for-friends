@@ -36,19 +36,18 @@ cd D:\OpenCode\live-translator
 gh auth login
 ```
 
-Дальше на каждый релиз:
+Дальше на каждый релиз — одна команда, она делает всё сама (коммит, push,
+релиз `v<версия>` с установщиком, первый раз ещё и заливку компонентов):
 
 ```powershell
 cd D:\OpenCode\live-translator
-git add -A
-git commit -m "Версия 1.0.1"
-git push
-gh release create v1.0.1 "dist\LiveTranslator-Setup-1.0.1.exe" --title "1.0.1" --notes "Что изменилось"
+powershell -ExecutionPolicy Bypass -File build\publish.ps1
 ```
 
 Тег обязан совпадать с версией в `version.json` (с точностью до `v`), а файл —
 начинаться с `LiveTranslator-Setup`. По этим двум признакам приложение находит
-обновление.
+обновление. Скрипт берёт и то, и другое из `version.json`, так что ошибиться
+номером нельзя.
 
 ## 4. Проверить
 
@@ -83,8 +82,10 @@ gh release create components-v1 dist\runtime.zip dist\models-whisper.zip dist\mo
 .venv\Scripts\python.exe build\build_release.py --full
 ```
 
-`dist\LiveTranslator-Full-<версия>.exe` уже содержит среду и модели. Заливать его
-можно в тот же релиз — приложение его игнорирует, обновляется маленьким файлом.
+`dist\LiveTranslator-Full-<версия>.exe` уже содержит среду и модели. Он выходит
+не одним файлом, а установщиком плюс частями `-1.bin`, `-2.bin`, `-3.bin` —
+Windows не даёт собрать один exe больше 4 ГБ. При переносе на другой компьютер
+копируй все части рядом: установщик сам найдёт свои `.bin`.
 
 ## Если что-то сломалось
 
