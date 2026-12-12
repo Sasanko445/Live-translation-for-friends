@@ -288,6 +288,12 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
             asr.hotwords = cfg["asr"]["hotwords"]
             save_later()
             return
+        if "asr_language" in change:
+            code = str(change["asr_language"] or "").strip().lower() or None
+            cfg["asr"]["language"] = code
+            asr.set_language(code)
+            save_later()
+            return
         for key in ("mode", "process"):
             if key in change:
                 cfg["capture"][key] = change[key]
@@ -381,13 +387,13 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
             log("Проверка озвучки уже идёт — подожди.")
             return
         forced = str(cfg["reply"].get("friend_language") or "auto").lower()
-        lang = (forced if forced in samples else (asr.language or "en")).lower()
         samples = {
             "ru": "Проверка связи. Так звучит мой перевод.",
             "uk": "Перевірка зв'язку. Так звучить мій переклад.",
             "en": "Radio check. This is how my translated voice sounds.",
             "fr": "Essai radio. Voici ma voix traduite.",
         }
+        lang = (forced if forced in samples else (asr.language or "en")).lower()
         text = samples.get(lang, samples["en"])
         device = cfg["reply"].get("output_device")
         log(f"Проверка озвучки [{lang}] → {device or 'устройство по умолчанию'}")

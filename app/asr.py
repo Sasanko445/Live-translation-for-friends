@@ -25,6 +25,16 @@ DEFAULT_LANGUAGES = ("ru", "uk", "en", "fr")
 # время отклика.
 MODEL_LOCK = threading.Lock()
 
+# Короткая подсказка на языке собеседника. Whisper с ней заметно реже
+# путает язык на коротких фразах и точнее ставит знаки. Держим её совсем
+# короткой: длинную модель иногда «пересказывает» вместо распознавания.
+LANGUAGE_PROMPTS = {
+    "ru": "Разговор на русском языке.",
+    "uk": "Розмова українською мовою.",
+    "en": "Conversation in English.",
+    "fr": "Conversation en français.",
+}
+
 JUNK = (
     "thank you",
     "thanks for watching",
@@ -97,6 +107,15 @@ class StreamingASR:
         # в именах собственных.
         self.hotwords = str(cfg.get("hotwords") or "").strip()
         self.final_beam = int(cfg.get("final_beam") or 5)
+        # Язык можно зафиксировать вручную (например, для французского
+        # собеседника). Иначе определяем сами — но не навсегда: раз в
+        # несколько фраз перепроверяем, чтобы не застрять на ошибке.
+        self.auto_language = not bool(self._lang)
+        self._last_detected = self._lang
+        self._finals = 0
+        self._switch_hits = 0
+        self._lock_probability = float(cfg.get("language_lock") or 0.75)
+        self._recheck_every = int(cfg.get("language_recheck") or 5)
         self.model = self._load_model()
 
     # ------------------------------------------------------------------
@@ -143,7 +162,27 @@ class StreamingASR:
 
     def reset_language(self) -> None:
         self._lang = None
+        self.auto_language = True
+        self._last_detected = None
+        self._switch_hits = 0
         self.log("Язык сброшен — определю заново по следующей фразе.")
+
+    def set_language(self, code) -> None:
+        """Фиксирует язык распознавания или включает автоопределение.
+
+        code — "ru", "uk", "en", "fr" или пусто/Nothing (авто).
+        """
+        code = str(code or "").strip().lower() or None
+        if code and code not in self._allowed:
+            code = None
+        self._lang = code
+        self.auto_language = not bool(code)
+        self._last_detected = code
+        self._switch_hits = 0
+        if code:
+            self.log(f"Распознавание: язык зафиксирован — {code}.")
+        else:
+            self.log("Распознавание: язык определяется автоматически.")
 
     @property
     def language(self) -> str | None:
@@ -181,12 +220,15 @@ class StreamingASR:
         language = None if (detect or not self._lang) else self._lang
         beam = self.final_beam if final else 1
         hint = self.hotwords if (final and self.hotwords) else None
+        prompt = LANGUAGE_PROMPTS.get(language or "")
         with MODEL_LOCK:
             segments, info = self.model.transcribe(
                 self._prepare(audio),
                 language=language,
                 beam_size=beam,
                 hotwords=hint,
+                initial_prompt=prompt,
+                language_detection_segments=3,
                 vad_filter=True,
                 vad_parameters={
                     "threshold": 0.35,
@@ -218,9 +260,53 @@ class StreamingASR:
             return self._lang
         detected = getattr(info, "language", None)
         probability = float(getattr(info, "language_probability", 0.0) or 0.0)
-        if detected in self._allowed and probability >= 0.55:
+        if detected in self._allowed and probability >= 0.45:
+            self._last_detected = str(detected)
             return str(detected)
-        return str(detected or "??")
+        # Уверенности мало — держим последний надёжный язык, чтобы не
+        # переводить французскую фразу как английскую.
+        if self._last_detected:
+            return self._last_detected
+        if detected in self._allowed:
+            return str(detected)
+        return "en"
+
+    def _maybe_lock(self, info, duration: float) -> None:
+        """Фиксирует язык, только если модель уверена и фраза не короткая."""
+        if self._lang or not self.auto_language:
+            return
+        detected = getattr(info, "language", None)
+        probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        if detected not in self._allowed or duration < 1.5:
+            return
+        if probability < self._lock_probability:
+            return
+        self._lang = str(detected)
+        self._last_detected = self._lang
+        self.log(f"Язык разговора: {self._lang} ({probability:.0%}).")
+
+    def _recheck(self, buffer: np.ndarray) -> None:
+        """Перепроверяет язык, чтобы ошибка определения не держалась вечно."""
+        try:
+            with MODEL_LOCK:
+                lang, probability, _ = self.model.detect_language(
+                    audio=self._prepare(buffer), language_detection_segments=1
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"ASR: {exc}")
+            return
+        if lang in self._allowed and str(lang) != self._lang and probability >= 0.8:
+            self._switch_hits += 1
+            if self._switch_hits >= 2:
+                self.log(
+                    f"Язык разговора изменён: {self._lang} → {lang} "
+                    f"({probability:.0%})."
+                )
+                self._lang = str(lang)
+                self._last_detected = str(lang)
+                self._switch_hits = 0
+        else:
+            self._switch_hits = 0
 
     # ------------------------------------------------------------------
     def _loop(self) -> None:
@@ -290,14 +376,17 @@ class StreamingASR:
             return
 
         try:
-            detect = self._lang is None and duration >= 1.5
+            detect = self._lang is None and duration >= 1.2
             text, info = self._transcribe(buffer, detect=detect, final=True)
+            self._finals += 1
             if detect:
-                detected = getattr(info, "language", None)
-                probability = float(getattr(info, "language_probability", 0.0) or 0.0)
-                if detected in self._allowed and probability >= 0.55:
-                    self._lang = str(detected)
-                    self.log(f"Язык разговора: {self._lang} ({probability:.0%}).")
+                self._maybe_lock(info, duration)
+            elif (
+                self.auto_language
+                and self._recheck_every > 0
+                and self._finals % self._recheck_every == 0
+            ):
+                self._recheck(buffer)
         except Exception as exc:  # noqa: BLE001
             self.log(f"ASR: {exc}")
             return

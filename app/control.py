@@ -230,6 +230,20 @@ class ControlWindow(QWidget):
         row.addWidget(self.hotwords_edit, 1)
         sound_layout.addLayout(row)
 
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Распознавание:"))
+        self.asr_lang_combo = QuietComboBox()
+        self.asr_lang_combo.addItem("Авто (определять)", "")
+        for label, code in LANGUAGES:
+            self.asr_lang_combo.addItem(label, code)
+        self.asr_lang_combo.setToolTip(
+            "Язык, на котором говорит собеседник. «Авто» — определять по речи; "
+            "если французский распознаётся плохо, выбери «Français» — тогда "
+            "модель не будет путать его с английским."
+        )
+        row.addWidget(self.asr_lang_combo, 1)
+        sound_layout.addLayout(row)
+
         hint = QLabel(
             "«Только Discord» и «Выбранное приложение» берут звук самой "
             "программы, независимо от наушников. «Всё аудио» пишет выбранное "
@@ -425,6 +439,12 @@ class ControlWindow(QWidget):
         )
         self.source_combo.blockSignals(False)
         self.hotwords_edit.setText(str(cfg.get("asr", {}).get("hotwords") or ""))
+        asr_lang = str(cfg.get("asr", {}).get("language") or "").lower()
+        self.asr_lang_combo.blockSignals(True)
+        self.asr_lang_combo.setCurrentIndex(
+            max(0, self.asr_lang_combo.findData(asr_lang))
+        )
+        self.asr_lang_combo.blockSignals(False)
         self._source_changed()
         self.refresh_reply_devices(
             mic_hint=reply_cfg.get("device"),
@@ -452,6 +472,11 @@ class ControlWindow(QWidget):
         self.hotwords_edit.editingFinished.connect(
             lambda: self.callbacks["on_capture"](
                 {"hotwords": self.hotwords_edit.text()}
+            )
+        )
+        self.asr_lang_combo.currentIndexChanged.connect(
+            lambda: self.callbacks["on_capture"](
+                {"asr_language": self.asr_lang_combo.currentData()}
             )
         )
         self.target_combo.currentIndexChanged.connect(
