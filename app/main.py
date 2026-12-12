@@ -283,6 +283,11 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
         save_later()
 
     def on_capture(change: dict) -> None:
+        if "hotwords" in change:
+            cfg["asr"]["hotwords"] = str(change["hotwords"] or "").strip()
+            asr.hotwords = cfg["asr"]["hotwords"]
+            save_later()
+            return
         for key in ("mode", "process"):
             if key in change:
                 cfg["capture"][key] = change[key]

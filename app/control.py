@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -200,6 +201,19 @@ class ControlWindow(QWidget):
         self.process_refresh_btn.setFixedWidth(36)
         process_layout.addWidget(self.process_refresh_btn)
         sound_layout.addWidget(self.process_box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Словарь:"))
+        self.hotwords_edit = QLineEdit()
+        self.hotwords_edit.setPlaceholderText(
+            "ники, игры, термины — через запятую (необязательно)"
+        )
+        self.hotwords_edit.setToolTip(
+            "Слова, которые распознавание часто путает: имена друзей, названия "
+            "игр, сленг. Подсказка применяется к финальным субтитрам."
+        )
+        row.addWidget(self.hotwords_edit, 1)
+        sound_layout.addLayout(row)
 
         hint = QLabel(
             "«Только Discord» и «Выбранное приложение» берут звук самой "
@@ -395,6 +409,7 @@ class ControlWindow(QWidget):
             max(0, self.source_combo.findData(capture_cfg.get("mode", "all")))
         )
         self.source_combo.blockSignals(False)
+        self.hotwords_edit.setText(str(cfg.get("asr", {}).get("hotwords") or ""))
         self._source_changed()
         self.refresh_reply_devices(
             mic_hint=reply_cfg.get("device"),
@@ -419,6 +434,11 @@ class ControlWindow(QWidget):
         self.source_combo.currentIndexChanged.connect(self._source_selected)
         self.process_combo.currentIndexChanged.connect(self._process_changed)
         self.process_refresh_btn.clicked.connect(lambda: self.refresh_processes())
+        self.hotwords_edit.editingFinished.connect(
+            lambda: self.callbacks["on_capture"](
+                {"hotwords": self.hotwords_edit.text()}
+            )
+        )
         self.target_combo.currentIndexChanged.connect(
             lambda _: self.callbacks["on_target"](self.target_combo.currentData())
         )

@@ -92,6 +92,11 @@ class StreamingASR:
         self._lang = (cfg.get("language") or "").lower() or None
         allowed = cfg.get("allowed_languages") or DEFAULT_LANGUAGES
         self._allowed = {str(item).lower() for item in allowed}
+        # Слова, которые модель почти не знает: ники, названия игр, термины.
+        # Их подсказываем при финальном распознавании — сильно снижает ошибки
+        # в именах собственных.
+        self.hotwords = str(cfg.get("hotwords") or "").strip()
+        self.final_beam = int(cfg.get("final_beam") or 5)
         self.model = self._load_model()
 
     # ------------------------------------------------------------------
@@ -154,15 +159,41 @@ class StreamingASR:
                 self._buf = self._buf[-limit:]
 
     # ------------------------------------------------------------------
-    def _transcribe(self, audio: np.ndarray, detect: bool = False):
+    def _prepare(self, audio: np.ndarray) -> np.ndarray:
+        """Готовит звук к распознаванию.
+
+        Убирает постоянную составляющую (гул, наводки) и выравнивает
+        громкость — тихая речь с наушников иначе распознаётся заметно хуже.
+        """
+        x = np.asarray(audio, dtype=np.float32)
+        if not len(x):
+            return x
+        x = x - float(np.mean(x))
+        peak = float(np.max(np.abs(x))) or 1.0
+        rms = float(np.sqrt(np.mean(x * x))) or 0.0
+        if rms > 1e-4:
+            gain = min(0.08 / rms, 0.99 / peak)
+            if gain > 0.2:
+                x = x * gain
+        return np.clip(x, -1.0, 1.0)
+
+    def _transcribe(self, audio: np.ndarray, detect: bool = False, final: bool = False):
         language = None if (detect or not self._lang) else self._lang
+        beam = self.final_beam if final else 1
+        hint = self.hotwords if (final and self.hotwords) else None
         with MODEL_LOCK:
             segments, info = self.model.transcribe(
-                audio,
+                self._prepare(audio),
                 language=language,
-                beam_size=1,
+                beam_size=beam,
+                hotwords=hint,
                 vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 100},
+                vad_parameters={
+                    "threshold": 0.35,
+                    "min_speech_duration_ms": 200,
+                    "min_silence_duration_ms": 300,
+                    "speech_pad_ms": 120,
+                },
                 condition_on_previous_text=False,
                 without_timestamps=True,
                 no_repeat_ngram_size=3,
@@ -260,7 +291,7 @@ class StreamingASR:
 
         try:
             detect = self._lang is None and duration >= 1.5
-            text, info = self._transcribe(buffer, detect=detect)
+            text, info = self._transcribe(buffer, detect=detect, final=True)
             if detect:
                 detected = getattr(info, "language", None)
                 probability = float(getattr(info, "language_probability", 0.0) or 0.0)
