@@ -27,6 +27,21 @@ from .process_audio import list_app_processes
 from .tts import VOICE_CHOICES, list_output_devices
 from .version import current_version
 
+class QuietComboBox(QComboBox):
+    """Список, который не переключается колесом мыши сам по себе.
+
+    Иначе случайное вращение колеса над панелью меняет язык, устройство
+    или голос. Колесо работает только когда список в фокусе — то есть по
+    нему щёлкнули мышью.
+    """
+
+    def wheelEvent(self, event):  # noqa: N802 — имя задано Qt
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
 POSITIONS = [
     ("Слева сверху", "top-left"),
     ("Справа сверху", "top-right"),
@@ -141,7 +156,7 @@ class ControlWindow(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Положение:"))
-        self.position_combo = QComboBox()
+        self.position_combo = QuietComboBox()
         for label, value in POSITIONS:
             self.position_combo.addItem(label, value)
         row.addWidget(self.position_combo, 1)
@@ -177,7 +192,7 @@ class ControlWindow(QWidget):
         sound_layout.setSpacing(6)
         row = QHBoxLayout()
         row.addWidget(QLabel("Слушать:"))
-        self.source_combo = QComboBox()
+        self.source_combo = QuietComboBox()
         self.source_combo.addItem("Всё аудио с устройства", "all")
         self.source_combo.addItem("Только Discord", "discord")
         self.source_combo.addItem("Выбранное приложение", "process")
@@ -186,7 +201,7 @@ class ControlWindow(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Устройство:"))
-        self.device_combo = QComboBox()
+        self.device_combo = QuietComboBox()
         row.addWidget(self.device_combo, 1)
         sound_layout.addLayout(row)
 
@@ -194,7 +209,7 @@ class ControlWindow(QWidget):
         process_layout = QHBoxLayout(self.process_box)
         process_layout.setContentsMargins(0, 0, 0, 0)
         process_layout.addWidget(QLabel("Приложение:"))
-        self.process_combo = QComboBox()
+        self.process_combo = QuietComboBox()
         process_layout.addWidget(self.process_combo, 1)
         self.process_refresh_btn = QPushButton("↻")
         self.process_refresh_btn.setToolTip("Обновить список приложений")
@@ -252,13 +267,13 @@ class ControlWindow(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Микрофон:"))
-        self.mic_combo = QComboBox()
+        self.mic_combo = QuietComboBox()
         row.addWidget(self.mic_combo, 1)
         rep_layout.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Мой язык:"))
-        self.my_lang_combo = QComboBox()
+        self.my_lang_combo = QuietComboBox()
         for label, value in LANGUAGES:
             self.my_lang_combo.addItem(label, value)
         row.addWidget(self.my_lang_combo, 1)
@@ -266,7 +281,7 @@ class ControlWindow(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Собеседник:"))
-        self.friend_lang_combo = QComboBox()
+        self.friend_lang_combo = QuietComboBox()
         self.friend_lang_combo.addItem("Определять сам", "auto")
         for label, value in LANGUAGES:
             self.friend_lang_combo.addItem(label, value)
@@ -275,19 +290,19 @@ class ControlWindow(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Голос:"))
-        self.voice_combo = QComboBox()
+        self.voice_combo = QuietComboBox()
         row.addWidget(self.voice_combo, 1)
         rep_layout.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Озвучивать в:"))
-        self.out_combo = QComboBox()
+        self.out_combo = QuietComboBox()
         row.addWidget(self.out_combo, 1)
         rep_layout.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Слышать в:"))
-        self.monitor_combo = QComboBox()
+        self.monitor_combo = QuietComboBox()
         row.addWidget(self.monitor_combo, 1)
         rep_layout.addLayout(row)
 
@@ -322,14 +337,14 @@ class ControlWindow(QWidget):
         tr_layout.setSpacing(6)
         row = QHBoxLayout()
         row.addWidget(QLabel("Режим:"))
-        self.mode_combo = QComboBox()
+        self.mode_combo = QuietComboBox()
         self.mode_combo.addItem("Онлайн — быстро", "online")
         self.mode_combo.addItem("Локально — без интернета", "local")
         row.addWidget(self.mode_combo, 1)
         tr_layout.addLayout(row)
         row = QHBoxLayout()
         row.addWidget(QLabel("На язык:"))
-        self.target_combo = QComboBox()
+        self.target_combo = QuietComboBox()
         for label, value in LANGUAGES:
             self.target_combo.addItem(label, value)
         row.addWidget(self.target_combo, 1)
