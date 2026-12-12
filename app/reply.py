@@ -14,7 +14,7 @@ import time
 
 import numpy as np
 
-from .asr import JUNK, MODEL_LOCK
+from .asr import JUNK, MODEL_LOCK, collapse_repeats
 from .mic import Microphone
 from .tts import Speaker
 
@@ -48,6 +48,9 @@ class ReplyEngine:
         self.min_seconds = float(cfg.get("min_seconds", 0.4))
         self.monitor = bool(cfg.get("monitor", False))
         self.fallback_language = str(cfg.get("fallback_language") or "en")
+        # Язык собеседника: "auto" — определять по его речи, иначе принудительно.
+        self.friend_language = str(cfg.get("friend_language") or "auto").lower()
+        self._state = "idle"
         self.mic = Microphone(cfg.get("device"), log=log)
         self.speaker = Speaker(tts_cfg, log=log)
         self._lock = threading.Lock()
@@ -58,7 +61,18 @@ class ReplyEngine:
         self._recording = False
 
     # ------------------------------------------------------------------
+    def _set_state(self, state: str) -> None:
+        self._state = state
+        self.on_state(state)
+
     def start_recording(self) -> bool:
+        # Говорю поверх озвучки: обрываем её, как в рации.
+        if self._busy and self._state == "speaking":
+            self.log("Ответ: перебиваю озвучку.")
+            self.speaker.interrupt()
+            deadline = time.time() + 3.0
+            while self._busy and time.time() < deadline:
+                time.sleep(0.05)
         if self._busy:
             stuck_for = time.time() - self._busy_since
             if stuck_for < STUCK_SECONDS:
@@ -79,7 +93,7 @@ class ReplyEngine:
         self._busy = True
         self._busy_since = time.time()
         self._recording = True
-        self.on_state("recording")
+        self._set_state("recording")
         return True
 
     def stop_recording(self) -> None:
@@ -98,9 +112,9 @@ class ReplyEngine:
         if seconds < self.min_seconds:
             self.log(f"Ответ: слишком коротко ({seconds:.1f} с) — пропускаю.")
             self._busy = False
-            self.on_state("idle")
+            self._set_state("idle")
             return
-        self.on_state("thinking")
+        self._set_state("thinking")
         threading.Thread(
             target=self._process_audio,
             args=(audio,),
@@ -111,7 +125,7 @@ class ReplyEngine:
     # ------------------------------------------------------------------
     def process_audio(self, audio: np.ndarray, friend_language: str | None = None) -> None:
         """Обработать готовый кусок аудио (для самопроверки)."""
-        self.on_state("thinking")
+        self._set_state("thinking")
         self._process_audio(audio, friend_language)
 
     def _process_audio(self, audio: np.ndarray, friend_language: str | None = None) -> None:
@@ -122,8 +136,10 @@ class ReplyEngine:
                 self.log("Ответ: речь не распознана.")
                 return
             self.log(f"Мой голос [{spoken_language}]: {text}")
-            friend = (friend_language or self.get_friend_language()
-                      or self.fallback_language)
+            friend = self.friend_language
+            if not friend or friend == "auto":
+                friend = (friend_language or self.get_friend_language()
+                          or self.fallback_language)
             friend = str(friend).lower()
             if friend == spoken_language:
                 translated = text
@@ -136,7 +152,7 @@ class ReplyEngine:
             self.on_result(text, translated, spoken_language, friend)
             if friend == spoken_language:
                 return
-            self.on_state("speaking")
+            self._set_state("speaking")
             self.speaker.speak(
                 translated,
                 friend,
@@ -149,7 +165,7 @@ class ReplyEngine:
         finally:
             self._busy = False
             self._recording = False
-            self.on_state("idle")
+            self._set_state("idle")
             self.log(f"Ответ обработан за {time.time() - started:.1f} с.")
 
     # ------------------------------------------------------------------
@@ -170,6 +186,10 @@ class ReplyEngine:
                 vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 120},
                 condition_on_previous_text=False,
                 without_timestamps=True,
+                no_repeat_ngram_size=3,
+                repetition_penalty=1.15,
+                compression_ratio_threshold=2.2,
+                temperature=[0.0, 0.3],
             )
             parts = []
             for segment in segments:
@@ -184,6 +204,6 @@ class ReplyEngine:
                 parts.append(piece)
         finally:
             MODEL_LOCK.release()
-        text = " ".join(parts).strip()
+        text = collapse_repeats(" ".join(parts).strip())
         spoken = str(getattr(info, "language", None) or language or "??").lower()
         return text, spoken

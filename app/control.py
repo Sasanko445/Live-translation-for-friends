@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from .audio import list_loopback_devices
 from .mic import list_input_devices
 from .process_audio import list_app_processes
-from .tts import list_output_devices
+from .tts import VOICE_CHOICES, list_output_devices
 from .version import current_version
 
 POSITIONS = [
@@ -251,6 +251,21 @@ class ControlWindow(QWidget):
         rep_layout.addLayout(row)
 
         row = QHBoxLayout()
+        row.addWidget(QLabel("Собеседник:"))
+        self.friend_lang_combo = QComboBox()
+        self.friend_lang_combo.addItem("Определять сам", "auto")
+        for label, value in LANGUAGES:
+            self.friend_lang_combo.addItem(label, value)
+        row.addWidget(self.friend_lang_combo, 1)
+        rep_layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Голос:"))
+        self.voice_combo = QComboBox()
+        row.addWidget(self.voice_combo, 1)
+        rep_layout.addLayout(row)
+
+        row = QHBoxLayout()
         row.addWidget(QLabel("Озвучивать в:"))
         self.out_combo = QComboBox()
         row.addWidget(self.out_combo, 1)
@@ -365,6 +380,12 @@ class ControlWindow(QWidget):
         self.my_lang_combo.setCurrentIndex(
             max(0, self.my_lang_combo.findData(reply_cfg.get("my_language", "ru")))
         )
+        self.voices_cfg = dict(cfg.get("tts", {}).get("voices") or {})
+        friend_lang = str(reply_cfg.get("friend_language") or "auto").lower()
+        self.friend_lang_combo.setCurrentIndex(
+            max(0, self.friend_lang_combo.findData(friend_lang))
+        )
+        self._fill_voices(friend_lang)
 
         self.refresh_devices(initial=cfg.get("capture", {}).get("device"))
         self.refresh_processes(initial=cfg.get("capture", {}).get("process"))
@@ -429,6 +450,8 @@ class ControlWindow(QWidget):
                 {"my_language": self.my_lang_combo.currentData()}
             )
         )
+        self.friend_lang_combo.currentIndexChanged.connect(self._friend_lang_changed)
+        self.voice_combo.currentIndexChanged.connect(self._voice_changed)
         self.out_combo.currentIndexChanged.connect(
             lambda _: self.callbacks["on_reply"](
                 {"output_device": self.out_combo.currentData()}
@@ -451,6 +474,32 @@ class ControlWindow(QWidget):
         self.show_check.blockSignals(False)
 
     # ------------------------------------------------------------------
+    def _fill_voices(self, lang) -> None:
+        lang = lang if lang in VOICE_CHOICES else "en"
+        self.voice_combo.blockSignals(True)
+        self.voice_combo.clear()
+        for label, voice in VOICE_CHOICES[lang]:
+            self.voice_combo.addItem(label, voice)
+        current = self.voices_cfg.get(lang)
+        index = self.voice_combo.findData(current) if current else -1
+        self.voice_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.voice_combo.blockSignals(False)
+
+    def _friend_lang_changed(self, _index: int) -> None:
+        lang = self.friend_lang_combo.currentData()
+        self._fill_voices(lang)
+        self.callbacks["on_reply"]({"friend_language": lang})
+
+    def _voice_changed(self, _index: int) -> None:
+        voice = self.voice_combo.currentData()
+        if not voice:
+            return
+        lang = self.friend_lang_combo.currentData()
+        if lang not in VOICE_CHOICES:
+            lang = "en"
+        self.voices_cfg[lang] = voice
+        self.callbacks["on_reply"]({"voice": {"lang": lang, "voice": voice}})
+
     def _opacity_changed(self, value: int) -> None:
         self.opacity_label.setText(f"{value}%")
         self.callbacks["on_overlay"]({"opacity": value / 100.0})

@@ -46,6 +46,34 @@ JUNK = (
 )
 
 
+def collapse_repeats(text: str) -> str:
+    """Убирает зацикливания Whisper: «раздуар, раздуар» → «раздуар».
+
+    На нечётком звуке модель иногда повторяет одно слово или фразу подряд.
+    Повторы подряд (без учёта регистра и знаков) схлопываем.
+    """
+    words = (text or "").split()
+    if len(words) < 2:
+        return (text or "").strip()
+
+    def norm(word: str) -> str:
+        return word.strip(" .,!?…;:—-").lower()
+
+    result: list[str] = []
+    for word in words:
+        if result and norm(result[-1]) == norm(word) and norm(word):
+            continue
+        # Повтор целой короткой фразы из двух слов: «да да да да».
+        if (
+            len(result) >= 2
+            and len(words) >= 2
+            and norm(result[-1]) == norm(word)
+        ):
+            continue
+        result.append(word)
+    return " ".join(result).strip()
+
+
 class StreamingASR:
     def __init__(self, cfg, on_partial, on_final, log=print):
         self.cfg = cfg
@@ -137,6 +165,9 @@ class StreamingASR:
                 vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 100},
                 condition_on_previous_text=False,
                 without_timestamps=True,
+                no_repeat_ngram_size=3,
+                repetition_penalty=1.1,
+                compression_ratio_threshold=2.4,
             )
             parts = []
             for segment in segments:
@@ -149,7 +180,7 @@ class StreamingASR:
                 if any(junk in low for junk in JUNK) and len(low) <= 90:
                     continue
                 parts.append(text)
-        return " ".join(parts).strip(), info
+        return collapse_repeats(" ".join(parts).strip()), info
 
     def _language(self, info) -> str:
         if self._lang:

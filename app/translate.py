@@ -108,12 +108,20 @@ class Translator:
 
     def unload(self) -> bool:
         """Освободить локальную NLLB (RAM/VRAM), когда она не нужна."""
-        with self._engine_lock:
-            if self._engine is None:
-                return False
-            self._engine = None
-            self._engine_failed = False
-            self._cache.clear()
+        # Если прямо сейчас идёт перевод, выгружать нельзя: получится
+        # «загрузили 16 секунд и сразу выкинули», а фраза повиснет.
+        if not self._lock.acquire(timeout=2.0):
+            self.log("Локальная модель занята переводом — выгрузку отложил.")
+            return False
+        try:
+            with self._engine_lock:
+                if self._engine is None:
+                    return False
+                self._engine = None
+                self._engine_failed = False
+                self._cache.clear()
+        finally:
+            self._lock.release()
         import gc
 
         gc.collect()

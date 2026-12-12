@@ -327,6 +327,7 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
             "enabled",
             "device",
             "my_language",
+            "friend_language",
             "output_device",
             "passthrough",
             "monitor",
@@ -338,6 +339,15 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
             reply_enabled["value"] = bool(change["enabled"])
         if "my_language" in change:
             reply.my_language = str(change["my_language"])
+        if "friend_language" in change:
+            reply.friend_language = str(change["friend_language"]).lower()
+        if "voice" in change:
+            voice = change["voice"] or {}
+            lang = str(voice.get("lang") or "").lower()
+            name = str(voice.get("voice") or "")
+            if lang and name:
+                reply.speaker.update_voices({lang: name})
+                cfg["tts"].setdefault("voices", {})[lang] = name
         if "device" in change:
             reply.mic.device_hint = change["device"]
         if "output_device" in change:
@@ -365,7 +375,8 @@ def run_gui(cfg: dict, source_hint: str | None, target: str, log) -> int:
         if voice_test["busy"]:
             log("Проверка озвучки уже идёт — подожди.")
             return
-        lang = (asr.language or "en").lower()
+        forced = str(cfg["reply"].get("friend_language") or "auto").lower()
+        lang = (forced if forced in samples else (asr.language or "en")).lower()
         samples = {
             "ru": "Проверка связи. Так звучит мой перевод.",
             "uk": "Перевірка зв'язку. Так звучить мій переклад.",

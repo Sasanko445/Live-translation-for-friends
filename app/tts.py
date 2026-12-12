@@ -33,6 +33,27 @@ DEFAULT_VOICES = {
     "fr": "fr-FR-HenriNeural",
 }
 
+# Голоса, которые можно выбрать в панели (язык → список «подпись, голос»).
+VOICE_CHOICES = {
+    "ru": [
+        ("Дмитрий (муж.)", "ru-RU-DmitryNeural"),
+        ("Светлана (жен.)", "ru-RU-SvetlanaNeural"),
+    ],
+    "uk": [
+        ("Остап (муж.)", "uk-UA-OstapNeural"),
+        ("Полина (жен.)", "uk-UA-PolinaNeural"),
+    ],
+    "en": [
+        ("Guy (муж.)", "en-US-GuyNeural"),
+        ("Aria (жен.)", "en-US-AriaNeural"),
+        ("Jenny (жен.)", "en-US-JennyNeural"),
+    ],
+    "fr": [
+        ("Henri (муж.)", "fr-FR-HenriNeural"),
+        ("Denise (жен.)", "fr-FR-DeniseNeural"),
+    ],
+}
+
 HOST_PRIORITY = {"Windows WASAPI": 3, "Windows DirectSound": 1, "MME": 0}
 
 
@@ -96,7 +117,15 @@ class Speaker:
         self.voices.update({str(k): str(v) for k, v in (cfg.get("voices") or {}).items()})
         self.volume = float(cfg.get("volume", 1.0))
         self.engine = str(cfg.get("engine") or "edge").lower()
+        # Флаг «прервать озвучку»: пользователь снова нажал кнопку ответа.
+        self._stop = threading.Event()
         TEMP.mkdir(exist_ok=True)
+
+    def update_voices(self, mapping: dict) -> None:
+        self.voices.update({str(k): str(v) for k, v in (mapping or {}).items()})
+
+    def interrupt(self) -> None:
+        self._stop.set()
 
     # ------------------------------------------------------------------
     def synthesize(self, text: str, lang: str, rate: int = 24000) -> np.ndarray:
@@ -151,14 +180,25 @@ class Speaker:
                 audio = np.frombuffer(converted, dtype=np.int16).astype(np.float32) / 32768.0
             if channels > 1:
                 audio = np.repeat(audio[:, None], channels, axis=1)
+            # Пишем потоком небольшими блоками, чтобы озвучку можно было
+            # прервать новым нажатием кнопки (sd.play/sd.wait не прерывается).
+            stream = sd.OutputStream(
+                samplerate=target_rate,
+                channels=channels,
+                device=index,
+                dtype="float32",
+            )
+            stream.start()
             try:
-                # blocking=False намеренно игнорируем: иначе следующий вызов
-                # sd.play() начнётся поверх текущего и снова уронит PortAudio.
-                sd.play(audio, target_rate, device=index, blocking=True)
-                sd.wait()
+                block = max(256, int(target_rate * 0.1))
+                for start in range(0, len(audio), block):
+                    if self._stop.is_set():
+                        break
+                    stream.write(np.ascontiguousarray(audio[start:start + block]))
             finally:
                 try:
-                    sd.stop()
+                    stream.stop()
+                    stream.close()
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -174,6 +214,7 @@ class Speaker:
         # Одна фраза за раз: иначе кнопка проверки и ответ начинают
         # синтез/воспроизведение одновременно.
         with _SPEAK_LOCK:
+            self._stop.clear()
             started = time.time()
             try:
                 samples = self.synthesize(text, lang)
@@ -197,6 +238,8 @@ class Speaker:
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"Воспроизведение не удалось: {exc}")
                 if monitor and device_hint:
+                    if self._stop.is_set():
+                        return played
                     try:
                         self.play(samples, 24000, device_hint=monitor_device)
                     except Exception as exc:  # noqa: BLE001

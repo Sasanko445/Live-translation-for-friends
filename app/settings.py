@@ -72,6 +72,7 @@ DEFAULTS = {
     "reply": {
         "enabled": True,
         "my_language": "ru",
+        "friend_language": "auto",
         "device": None,
         "output_device": None,
         "monitor": False,
