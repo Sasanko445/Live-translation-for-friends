@@ -18,6 +18,12 @@ from .asr import JUNK, MODEL_LOCK
 from .mic import Microphone
 from .tts import Speaker
 
+# Если предыдущая фраза считается дольше этого времени — считаем, что она
+# зависла (сеть, GPU, битый поток), и разрешаем запись заново. Без этого
+# одно зависание выключало голосовой ответ до перезапуска приложения.
+STUCK_SECONDS = 60.0
+LOCK_WAIT_SECONDS = 25.0
+
 
 class ReplyEngine:
     def __init__(
@@ -46,22 +52,44 @@ class ReplyEngine:
         self.speaker = Speaker(tts_cfg, log=log)
         self._lock = threading.Lock()
         self._busy = False
+        self._busy_since = 0.0
+        # Открыт ли микрофон прямо сейчас. Нужен, чтобы отпускание кнопки без
+        # нажатия не пыталось остановить несуществующую запись.
+        self._recording = False
 
     # ------------------------------------------------------------------
     def start_recording(self) -> bool:
         if self._busy:
-            self.log("Ответ: ещё обрабатываю предыдущую фразу.")
-            return False
+            stuck_for = time.time() - self._busy_since
+            if stuck_for < STUCK_SECONDS:
+                self.log(
+                    f"Ответ: ещё обрабатываю предыдущую фразу ({stuck_for:.0f} с)."
+                )
+                return False
+            self.log(
+                f"Ответ: предыдущая фраза висит {stuck_for:.0f} с — сбрасываю и пишу заново."
+            )
+            self._busy = False
+            self._recording = False
         try:
             self.mic.start()
         except Exception as exc:  # noqa: BLE001
             self.log(f"Микрофон не открылся: {exc}")
             return False
         self._busy = True
+        self._busy_since = time.time()
+        self._recording = True
         self.on_state("recording")
         return True
 
     def stop_recording(self) -> None:
+        # Кнопку отпустили, не начав запись (нажатие отклонено, потому что
+        # предыдущая фраза ещё обрабатывалась). Ничего не делаем: иначе
+        # получится «0.0 с» и сбитое состояние.
+        if not self._recording:
+            self.log("Ответ: запись не начиналась — отпускание кнопки пропускаю.")
+            return
+        self._recording = False
         audio = self.mic.stop()
         limit = int(16000 * float(self.cfg.get("max_seconds", 20)))
         if len(audio) > limit:
@@ -69,6 +97,7 @@ class ReplyEngine:
         seconds = len(audio) / 16000.0
         if seconds < self.min_seconds:
             self.log(f"Ответ: слишком коротко ({seconds:.1f} с) — пропускаю.")
+            self._busy = False
             self.on_state("idle")
             return
         self.on_state("thinking")
@@ -119,13 +148,20 @@ class ReplyEngine:
             self.log(f"Ответ: ошибка — {exc}")
         finally:
             self._busy = False
+            self._recording = False
             self.on_state("idle")
             self.log(f"Ответ обработан за {time.time() - started:.1f} с.")
 
     # ------------------------------------------------------------------
     def _transcribe(self, audio: np.ndarray) -> tuple[str, str]:
         language = self.my_language or None
-        with MODEL_LOCK:
+        # Не ждём вечно: субтитры могут держать модель долго. Лучше честно
+        # сказать «занято», чем повесить голосовой ответ на всю сессию.
+        if not MODEL_LOCK.acquire(timeout=LOCK_WAIT_SECONDS):
+            raise RuntimeError(
+                f"распознавание занято субтитрами дольше {LOCK_WAIT_SECONDS:.0f} с"
+            )
+        try:
             segments, info = self.model.transcribe(
                 audio,
                 language=language,
@@ -146,6 +182,8 @@ class ReplyEngine:
                 if any(junk in low for junk in JUNK) and len(low) <= 60:
                     continue
                 parts.append(piece)
+        finally:
+            MODEL_LOCK.release()
         text = " ".join(parts).strip()
         spoken = str(getattr(info, "language", None) or language or "??").lower()
         return text, spoken
